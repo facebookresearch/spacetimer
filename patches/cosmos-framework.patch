@@ -1,0 +1,412 @@
+Spacetimer patch to NVIDIA cosmos-framework at commit 692c410583a2e1271cdc355ffe2ffe574c2ae625
+(https://github.com/NVIDIA/cosmos-framework). It modifies six files of cosmos-framework and contains portions of
+them, which are distributed under the OpenMDW License Agreement, version 1.1 (LICENSES/OpenMDW-1.1.txt).
+Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) Meta Platforms, Inc. and affiliates.
+
+diff --git a/cosmos_framework/data/generator/sequence_packing/packers.py b/cosmos_framework/data/generator/sequence_packing/packers.py
+index 6833393..ea2df62 100644
+--- a/cosmos_framework/data/generator/sequence_packing/packers.py
++++ b/cosmos_framework/data/generator/sequence_packing/packers.py
+@@ -1,5 +1,6 @@
+ # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ # SPDX-License-Identifier: OpenMDW-1.1
++# Copyright (c) Meta Platforms, Inc. and affiliates.
+ 
+ """Top-level input sequence packing orchestration."""
+ 
+@@ -148,6 +149,9 @@ def pack_input_sequence(
+                 "Autoregressive mRoPE temporal offsets are not wired for explicit UniAE vision temporal positions yet."
+             )
+     use_float_mrope_positions = enable_fps_modulation or explicit_vision_temporal_positions_active
++    spatial_positions_active = gen_data_clean.spatial_positions_vision is not None
++    if spatial_positions_active:
++        use_float_mrope_positions = True
+ 
+     # Initialize mutable builder state for sequence construction.
+     seq_builder = PackedSequenceBuilder()
+@@ -268,7 +272,13 @@ def pack_input_sequence(
+                 # offset equals snapshot + latent_t (single-clip semantics for
+                 # downstream EOV / next-modality tokens).
+                 shared_grid = sequence_plan.share_vision_temporal_positions and num_vis > 1
+-                items_temporal_offset_snapshot = seq_builder.mrope_temporal_offset
++                reset_grid = sequence_plan.reset_vision_mrope_per_item
++                items_temporal_offset_snapshot = (
++                    initial_mrope_temporal_offset + unified_3d_mrope_temporal_modality_margin
++                    if reset_grid
++                    else seq_builder.mrope_temporal_offset
++                )
++                reset_next_offsets: list[int | float] = []
+                 shared_latent_t: int | None = None
+                 shared_patch_h: int | None = None
+                 shared_patch_w: int | None = None
+@@ -341,6 +351,9 @@ def pack_input_sequence(
+                         # Rewind so this item starts at the same temporal offset as item 0.
+                         seq_builder.set_mrope_temporal_offset(items_temporal_offset_snapshot)
+ 
++                    if reset_grid:
++                        seq_builder.set_mrope_temporal_offset(items_temporal_offset_snapshot)
++
+                     item_split_len = seq_builder.pack_vision_tokens(
+                         input_vision_tokens=input_vision_tokens,
+                         condition_frame_indexes_vision=item_condition_frames,
+@@ -351,11 +364,18 @@ def pack_input_sequence(
+                         base_fps=base_fps,
+                         temporal_compression_factor=temporal_compression_factor,
+                         vision_temporal_positions=vision_temporal_positions,
++                        spatial_positions=(
++                            gen_data_clean.spatial_positions_vision[flat_vision_idx] if spatial_positions_active else None
++                        ),
+                     )
+                     vision_split_len += item_split_len
++                    if reset_grid:
++                        reset_next_offsets.append(seq_builder.mrope_temporal_offset)
+                     if track_item_split_lens:
+                         sample_item_split_lens.append(item_split_len)
+ 
++                if reset_next_offsets:
++                    seq_builder.set_mrope_temporal_offset(max(reset_next_offsets))
+                 if track_item_split_lens:
+                     seq_builder.vision_item_split_lens.append(sample_item_split_lens)
+                 sample_len += vision_split_len
+diff --git a/cosmos_framework/data/generator/sequence_packing/sequence.py b/cosmos_framework/data/generator/sequence_packing/sequence.py
+index 095e19d..a2d0fdd 100644
+--- a/cosmos_framework/data/generator/sequence_packing/sequence.py
++++ b/cosmos_framework/data/generator/sequence_packing/sequence.py
+@@ -1,5 +1,6 @@
+ # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ # SPDX-License-Identifier: OpenMDW-1.1
++# Copyright (c) Meta Platforms, Inc. and affiliates.
+ 
+ """Sequence builder/output and plan helpers for VFM sequence packing."""
+ 
+@@ -244,6 +245,7 @@ class PackedSequenceBuilder:
+         base_fps: float = 24.0,
+         temporal_compression_factor: int = 4,
+         vision_temporal_positions: torch.Tensor | None = None,
++        spatial_positions: torch.Tensor | None = None,
+     ) -> int:
+         """Pack vision tokens into the sequence.
+ 
+@@ -260,6 +262,8 @@ class PackedSequenceBuilder:
+             temporal_compression_factor: VAE temporal compression factor (default 4).
+             vision_temporal_positions: Optional explicit temporal coordinate per latent
+                 frame, shape ``(T,)``. Used by UniAE to account for kept boundary latents.
++            spatial_positions: Optional ``(2, T, H, W)`` (height, width) mRoPE coordinates replacing the default
++                spatial grid of this item's patches.
+ 
+         Returns:
+             Vision split length.
+@@ -311,6 +315,14 @@ class PackedSequenceBuilder:
+             temporal_positions=vision_temporal_positions,
+             actual_temporal_compression_factor=temporal_compression_factor,
+         )  # vision_mrope_ids: [3,N_vision_tokens]
++        if spatial_positions is not None:
++            if tuple(spatial_positions.shape) != (2, latent_t, patch_h, patch_w):
++                raise ValueError(
++                    "spatial_positions must have shape [2,T,H,W] matching the vision patch grid: "
++                    f"expected {(2, latent_t, patch_h, patch_w)}, got {tuple(spatial_positions.shape)}"
++                )
++            vision_mrope_ids = vision_mrope_ids.to(torch.float32)
++            vision_mrope_ids[1:] = spatial_positions.reshape(2, -1).to(device="cpu", dtype=torch.float32)
+         vision_mrope_ids = vision_mrope_ids.reshape(3, latent_t, frame_token_stride)  # [3,T,H*W]
+ 
+         vision_split_len = 0
+@@ -1016,6 +1028,8 @@ class SequencePlan:
+     # and equal fps across items. Default False preserves single-clip and
+     # image-editing semantics where items represent distinct time states.
+     share_vision_temporal_positions: bool = False
++    # Start every vision item at the fixed vision-modality mRoPE origin, independent of text length.
++    reset_vision_mrope_per_item: bool = False
+ 
+     # -- action modality --
+     has_action: bool = False
+diff --git a/cosmos_framework/model/generator/mot/cosmos3_vfm_network.py b/cosmos_framework/model/generator/mot/cosmos3_vfm_network.py
+index 3924576..b58bf6d 100644
+--- a/cosmos_framework/model/generator/mot/cosmos3_vfm_network.py
++++ b/cosmos_framework/model/generator/mot/cosmos3_vfm_network.py
+@@ -1,5 +1,6 @@
+ # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ # SPDX-License-Identifier: OpenMDW-1.1
++# Copyright (c) Meta Platforms, Inc. and affiliates.
+ 
+ import math
+ from typing import List, Tuple
+@@ -19,6 +20,7 @@ from cosmos_framework.model.generator.mot.modeling_utils import TimestepEmbedder
+ from cosmos_framework.model.generator.utils.memory import MemoryState
+ from cosmos_framework.data.generator.sequence_packing import ModalityData, PackedSequence
+ from cosmos_framework.data.generator.sequence_packing.natten import verify_natten_parameter_list
++from cosmos_framework.data.generator.sequence_packing.runtime import from_all_seq, get_gen_seq
+ 
+ 
+ class Cosmos3VFMNetworkConfig(PretrainedConfig):
+@@ -546,6 +548,12 @@ class Cosmos3VFMNetwork(PreTrainedModel):
+         )
+         return packed_sequence, packed_text_embedding.dtype
+ 
++    def build_generation_condition(
++        self, packed_seq: PackedSequence, packed_sequence: torch.Tensor
++    ) -> torch.Tensor | None:
++        """Optional ``[N_all, C]`` condition aligned row-by-row with ``packed_sequence``; ``None`` disables it."""
++        return None
++
+     def _encode_vision(
+         self,
+         packed_seq: PackedSequence,
+@@ -913,6 +921,7 @@ class Cosmos3VFMNetwork(PreTrainedModel):
+         original_latent_shapes: List[Tuple[int, int, int]] | None = None
+         if self.config.vision_gen:
+             original_latent_shapes = self._encode_vision(packed_seq, packed_sequence, target_dtype)
++        generation_condition = self.build_generation_condition(packed_seq, packed_sequence)
+ 
+         # encode action tokens
+         if self.config.action_gen:
+@@ -996,6 +1005,7 @@ class Cosmos3VFMNetwork(PreTrainedModel):
+             null_action_supertokens=packed_seq.null_action_supertokens,
+             pad_for_cuda_graphs=self.pad_for_cuda_graphs,
+         )
++        generation_condition_pack = None if generation_condition is None else from_all_seq(generation_condition, input_pack)
+ 
+         # ── Multi-control transfer: annotate SplitInfo with per-item ranges ──────
+         # Activated only when packed_seq carries control_weights, i.e. the caller
+@@ -1052,6 +1062,14 @@ class Cosmos3VFMNetwork(PreTrainedModel):
+             position_ids=packed_seq.position_ids,
+             parallel_dims=sequence_shard_parallel_dims,
+         )
++        if generation_condition_pack is not None:
++            generation_condition_pack, _ = get_context_parallel_sharded_sequence(
++                attn_implementation=self.config.joint_attn_implementation,
++                input_pack=generation_condition_pack,
++                position_ids=packed_seq.position_ids,
++                parallel_dims=sequence_shard_parallel_dims,
++            )
++            generation_condition = get_gen_seq(generation_condition_pack)
+ 
+         packed_outputs, lbl_metadata = self.language_model(
+             input_pack,
+@@ -1059,6 +1077,7 @@ class Cosmos3VFMNetwork(PreTrainedModel):
+             position_ids=packed_position_ids,
+             natten_metadata_list=natten_metadata_list,
+             memory=memory,
++            generation_condition=generation_condition,
+         )
+         last_hidden_state = get_context_parallel_last_hidden_state(
+             packed_outputs=packed_outputs,
+diff --git a/cosmos_framework/model/generator/mot/unified_mot.py b/cosmos_framework/model/generator/mot/unified_mot.py
+index 2bdebfd..748f1e9 100644
+--- a/cosmos_framework/model/generator/mot/unified_mot.py
++++ b/cosmos_framework/model/generator/mot/unified_mot.py
+@@ -1,5 +1,6 @@
+ # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ # SPDX-License-Identifier: OpenMDW-1.1
++# Copyright (c) Meta Platforms, Inc. and affiliates.
+ 
+ import json
+ import time
+@@ -869,6 +870,7 @@ def _impl_forward(
+     position_ids: torch.Tensor,
+     natten_metadata_list: list | None = None,
+     memory: MemoryState | None = None,
++    generation_condition: torch.Tensor | None = None,
+ ) -> tuple[SequencePack, dict[str, LBLMetadata]]:
+     """Shared training forward pass for the three MoT text models.
+ 
+@@ -927,6 +929,7 @@ def _impl_forward(
+             natten_metadata=None if natten_metadata_list is None else natten_metadata_list[i],
+             memory_value=memory_value,
+             gen_only=memory_gen_only,
++            generation_condition=generation_condition,
+         )
+ 
+         # MemoryState: store K/V produced by this layer (outside compile)
+@@ -1032,6 +1035,10 @@ class MoTDecoderLayer(nn.Module):
+         self.input_layernorm_moe_gen = layer_types.rms_norm(config.hidden_size, eps=config.rms_norm_eps)
+         self.post_attention_layernorm = layer_types.rms_norm(config.hidden_size, eps=config.rms_norm_eps)
+         self.post_attention_layernorm_moe_gen = layer_types.rms_norm(config.hidden_size, eps=config.rms_norm_eps)
++        # Optional modules (hidden [N_gen, D], condition [N_gen, C]) -> hidden applied after the generation
++        # pathway's pre-attention / pre-MLP norms; installed by models that condition generator tokens.
++        self.input_generation_modulation: nn.Module | None = None
++        self.mlp_generation_modulation: nn.Module | None = None
+ 
+     def forward(
+         self,
+@@ -1041,6 +1048,7 @@ class MoTDecoderLayer(nn.Module):
+         natten_metadata: dict | None = None,
+         memory_value: MemoryValue | None = None,
+         gen_only: bool = False,
++        generation_condition: torch.Tensor | None = None,
+     ) -> tuple[SequencePack, dict[str, LBLMetadata], KVToStore | None]:
+         """Forward pass with MoT routing and optional memory-augmented attention.
+ 
+@@ -1059,9 +1067,12 @@ class MoTDecoderLayer(nn.Module):
+             gen_only: When True, skip the understanding pathway (und K/V come from cache).
+         """
+         # Pre-Attention layernorm
++        gen_norm = self.input_layernorm_moe_gen(get_gen_seq(input))  # [N_gen,hidden_size]
++        if self.input_generation_modulation is not None:
++            gen_norm = self.input_generation_modulation(gen_norm, generation_condition)
+         pack_norm_out = from_und_gen_splits(
+             self.input_layernorm(get_und_seq(input)),  # [N_und,hidden_size]
+-            self.input_layernorm_moe_gen(get_gen_seq(input)),  # [N_gen,hidden_size]
++            gen_norm,
+             input,
+         )  # [N_und+N_gen,hidden_size]
+ 
+@@ -1124,6 +1135,8 @@ class MoTDecoderLayer(nn.Module):
+             # gen_only: skip und, compute gen tokens only
+             ln_out_und = residual_gen.new_empty(0, residual_gen.shape[-1])
+             ln_out_gen = self.post_attention_layernorm_moe_gen(residual_gen)
++            if self.mlp_generation_modulation is not None:
++                ln_out_gen = self.mlp_generation_modulation(ln_out_gen, generation_condition)
+ 
+             # UNPAD MLP INPUT (gen only)
+             gen_len = pack_attn_out["_num_full_tokens"]
+@@ -1147,6 +1160,8 @@ class MoTDecoderLayer(nn.Module):
+             # STANDARD PATH: Process both und and gen tokens
+             ln_out_und = self.post_attention_layernorm(residual_und)  # [N_und,hidden_size]
+             ln_out_gen = self.post_attention_layernorm_moe_gen(residual_gen)  # [N_gen,hidden_size]
++            if self.mlp_generation_modulation is not None:
++                ln_out_gen = self.mlp_generation_modulation(ln_out_gen, generation_condition)
+ 
+             # UNPAD MLP INPUT ===============
+             # NOTE: This is only need for the MoE auxiliary loss computation and to avoid
+@@ -2049,6 +2064,7 @@ class Qwen3VLTextForCausalLM(Qwen3VLPreTrainedModel):
+         position_ids: torch.Tensor,
+         natten_metadata_list: list | None = None,
+         memory: MemoryState | None = None,
++        generation_condition: torch.Tensor | None = None,
+     ) -> tuple[SequencePack, dict[str, LBLMetadata]]:
+         """Training forward pass — delegates to the dense text model."""
+         outputs = self.model(
+@@ -2057,6 +2073,7 @@ class Qwen3VLTextForCausalLM(Qwen3VLPreTrainedModel):
+             position_ids=position_ids,
+             natten_metadata_list=natten_metadata_list,
+             memory=memory,
++            generation_condition=generation_condition,
+         )
+         return outputs
+ 
+@@ -2188,6 +2205,7 @@ class Qwen3VLMoeTextForCausalLM(Qwen3VLMoePreTrainedModel):
+         position_ids: torch.Tensor,
+         natten_metadata_list: list | None = None,
+         memory: MemoryState | None = None,
++        generation_condition: torch.Tensor | None = None,
+     ) -> tuple[SequencePack, dict[str, LBLMetadata]]:
+         """Training forward pass — delegates to the MoE text model."""
+ 
+@@ -2197,6 +2215,7 @@ class Qwen3VLMoeTextForCausalLM(Qwen3VLMoePreTrainedModel):
+             position_ids=position_ids,
+             natten_metadata_list=natten_metadata_list,
+             memory=memory,
++            generation_condition=generation_condition,
+         )
+ 
+         return outputs
+@@ -2323,6 +2342,7 @@ class Nemotron3DenseVLTextForCausalLM(Nemotron3DenseVLPreTrainedModel):
+         position_ids: torch.Tensor,
+         natten_metadata_list: list | None = None,
+         memory: MemoryState | None = None,
++        generation_condition: torch.Tensor | None = None,
+     ) -> tuple[SequencePack, dict[str, LBLMetadata]]:
+         return self.model(
+             pack=pack,
+@@ -2330,6 +2350,7 @@ class Nemotron3DenseVLTextForCausalLM(Nemotron3DenseVLPreTrainedModel):
+             position_ids=position_ids,
+             natten_metadata_list=natten_metadata_list,
+             memory=memory,
++            generation_condition=generation_condition,
+         )
+ 
+     def generate_reasoner_text(
+diff --git a/cosmos_framework/model/generator/omni_mot_model.py b/cosmos_framework/model/generator/omni_mot_model.py
+index 6f3a0b4..93eff7b 100644
+--- a/cosmos_framework/model/generator/omni_mot_model.py
++++ b/cosmos_framework/model/generator/omni_mot_model.py
+@@ -1,5 +1,6 @@
+ # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ # SPDX-License-Identifier: OpenMDW-1.1
++# Copyright (c) Meta Platforms, Inc. and affiliates.
+ 
+ from __future__ import annotations
+ 
+@@ -173,6 +174,10 @@ class OmniMoTModel(ImaginaireModel):
+             self.tokenizer_sound_gen = None
+ 
+ 
++    def build_network(self, *, language_model: torch.nn.Module, network_config: Cosmos3VFMNetworkConfig) -> Cosmos3VFMNetwork:
++        """Construct the denoiser network; subclasses may install a specialized network."""
++        return Cosmos3VFMNetwork(language_model=language_model, config=network_config)
++
+     def build_net(self, dtype: torch.dtype, *, lora_enabled: bool | None = None) -> torch.nn.Module:
+         # Build model network and parallelize it.
+         lora_enabled = self.config.lora_enabled if lora_enabled is None else lora_enabled
+@@ -210,10 +215,7 @@ class OmniMoTModel(ImaginaireModel):
+                 sound_latent_fps=self.config.sound_latent_fps,
+             )
+             network_config._attn_implementation_internal = "eager"
+-            net = Cosmos3VFMNetwork(
+-                language_model=language_model,
+-                config=network_config,
+-            )
++            net = self.build_network(language_model=language_model, network_config=network_config)
+             net.pad_for_cuda_graphs = self.config.compile.use_cuda_graphs
+ 
+             # Inject LoRA BEFORE FSDP wrap, while still on meta device. The
+@@ -1952,6 +1954,7 @@ class OmniMoTModel(ImaginaireModel):
+             x0_tokens_vision=noise_x_vision,
+             fps_vision=gen_data_clean.fps_vision,
+             temporal_positions_vision=gen_data_clean.temporal_positions_vision,
++            spatial_positions_vision=gen_data_clean.spatial_positions_vision,
+             # Action fields
+             raw_state_action=gen_data_clean.raw_state_action if has_action else None,
+             x0_tokens_action=noise_x_action if has_action else None,
+@@ -2782,6 +2785,11 @@ class OmniMoTModel(ImaginaireModel):
+                 if gen_data_clean.temporal_positions_vision
+                 else None
+             )
++            subset_spatial_positions_vision = (
++                gen_data_clean.spatial_positions_vision[vis_start:vis_end]
++                if gen_data_clean.spatial_positions_vision
++                else None
++            )
+             subset_num_items = num_items[start:limit]
+         else:
+             # Standard single-item mode
+@@ -2794,6 +2802,9 @@ class OmniMoTModel(ImaginaireModel):
+                 if gen_data_clean.temporal_positions_vision
+                 else None
+             )
++            subset_spatial_positions_vision = (
++                gen_data_clean.spatial_positions_vision[start:limit] if gen_data_clean.spatial_positions_vision else None
++            )
+             subset_num_items = None
+         fps_vision = gen_data_clean.fps_vision[start:limit] if gen_data_clean.fps_vision is not None else None
+ 
+@@ -2832,6 +2843,7 @@ class OmniMoTModel(ImaginaireModel):
+             x0_tokens_sound=x0_tokens_sound,
+             fps_vision=fps_vision,
+             temporal_positions_vision=subset_temporal_positions_vision,
++            spatial_positions_vision=subset_spatial_positions_vision,
+             fps_action=fps_action,
+             fps_sound=fps_sound,
+             action_domain_id=action_domain_id,
+diff --git a/cosmos_framework/model/generator/utils/data_and_condition.py b/cosmos_framework/model/generator/utils/data_and_condition.py
+index 8b738b8..079636d 100644
+--- a/cosmos_framework/model/generator/utils/data_and_condition.py
++++ b/cosmos_framework/model/generator/utils/data_and_condition.py
+@@ -1,5 +1,6 @@
+ # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ # SPDX-License-Identifier: OpenMDW-1.1
++# Copyright (c) Meta Platforms, Inc. and affiliates.
+ 
+ """
+ Unified data and condition interface where we save the tokenized states and/or
+@@ -27,6 +28,8 @@ class GenerationDataClean:
+     x0_tokens_vision: list[torch.Tensor] | None = None  # tokenized latent state
+     fps_vision: torch.Tensor | None = None
+     temporal_positions_vision: list[torch.Tensor] | None = None  # one [T] tensor per vision latent item
++    # Optional [2, T, H, W] (height, width) mRoPE coordinates per vision item; None keeps the default grid.
++    spatial_positions_vision: list[torch.Tensor | None] | None = None
+ 
+     # Image editing: number of vision items per sample.
+     # When set, x0_tokens_vision is a flat list of individually-encoded image latents

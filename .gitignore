@@ -1,0 +1,16 @@
+# Local Cosmos 3 checkout and virtualenv created by install.sh
+cosmos-framework/
+.venv/
+
+# Python build and cache artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# Local verification and demo outputs
+spacetimer_verify_*/
+out/

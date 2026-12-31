@@ -1,0 +1,41 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+
+# Deploys the project page from the `spacetimer_site_root.tar.gz` asset of the `project-page` release, so the site
+# never enters the git history. Run it from the default branch (Actions > Deploy project page > Run workflow).
+name: Deploy project page
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+# Two jobs, so that "Re-run failed jobs" after a failed deployment reuses the uploaded artifact.
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download and extract the site
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download project-page --repo "$GITHUB_REPOSITORY" --pattern spacetimer_site_root.tar.gz
+          mkdir site && tar xzf spacetimer_site_root.tar.gz -C site
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
+        with:
+          path: site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5

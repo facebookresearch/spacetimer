@@ -1,0 +1,70 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spacetimer"
+version = "0.1.0"
+description = "Spacetimer: re-render a video along a new camera path and time map (inference on Cosmos 3)"
+readme = "README.md"
+license = {file = "LICENSE"}
+requires-python = ">=3.10"
+# cosmos-framework (patched) provides torch, transformers, huggingface_hub, pyyaml and the inference engine.
+dependencies = []
+
+[project.optional-dependencies]
+# Request builder: the runtime imports of VGGT-Omega / MapAnything / UniCeption, which install.sh --builder installs
+# without their declared dependencies (VGGT-Omega pins numpy<2, MapAnything needs numpy>=2; Cosmos locks numpy 2).
+builder = ["jaxtyping"]
+dev = ["pyrefly==1.5.2", "ruff==0.15.4"]
+
+[project.scripts]
+spacetimer-infer = "spacetimer.cli:main"
+spacetimer-build-requests = "spacetimer.builder.cli:main"
+spacetimer-demo = "spacetimer.apps.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["spacetimer*"]
+
+[tool.setuptools.package-data]
+spacetimer = ["configs/*.yaml"]
+
+[tool.ruff]
+# Matches Meta internal pyfmt formatting and import-sorting conventions.
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]
+# Let `ruff format` handle line wrapping; allow long help strings, URLs, and docstrings.
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+case-sensitive = false
+combine-as-imports = true
+detect-same-package = false
+order-by-type = false
+
+[tool.pyrefly]
+project-includes = ["spacetimer", "verify"]
+python-version = "3.12"
+ignore-missing-imports = [
+    "av",
+    "cosmos_framework.*",
+    "huggingface_hub.*",
+    "imageio_ffmpeg",
+    "mapanything.*",
+    "torch",
+    "torch.*",
+    "train_log.*",
+    "tyro",
+    "vggt_omega.*",
+    "yaml",
+]
+
+[tool.pyrefly.errors]
+missing-source-for-stubs = "ignore"
+
+[[tool.pyrefly.sub-config]]
+matches = "spacetimer/request.py"
+errors = { bad-override = "ignore" }
